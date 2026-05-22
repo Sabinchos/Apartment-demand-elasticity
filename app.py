@@ -84,8 +84,16 @@ _scopes_all, fmap, _scenarios_all, _map_obj_all, _comp_all, coefs = load_data()
 BETA_OLS = coefs["ols_multilevel"]["beta"]
 BETA_DML = coefs["dml"]["beta"]
 
-PERIOD_OPTIONS = ["янв–мар 2025", "фев–апр 2025", "мар–май 2025"]
-DEFAULT_PERIOD = "мар–май 2025"
+_period_meta = (
+    _scopes_all[["period_label", "forecast_month", "source_month_label"]]
+    .drop_duplicates()
+    .copy()
+)
+if "forecast_month" in _period_meta.columns:
+    _period_meta["forecast_month"] = pd.to_datetime(_period_meta["forecast_month"], errors="coerce")
+    _period_meta = _period_meta.sort_values(["forecast_month", "period_label"])
+PERIOD_OPTIONS = _period_meta["period_label"].dropna().astype(str).tolist()
+DEFAULT_PERIOD = "май 2025" if "май 2025" in PERIOD_OPTIONS else (PERIOD_OPTIONS[-1] if PERIOD_OPTIONS else None)
 
 
 def fmt_m2(v):
@@ -102,6 +110,24 @@ def fmt_pct(v):
 def fmt_mln(v):
     if v is None or pd.isna(v): return "-"
     return f"{v/1_000_000:.1f} млн руб."
+
+def fmt_int(v):
+    if v is None or pd.isna(v): return "-"
+    return f"{int(round(v)):,.0f}".replace(",", " ")
+
+def fmt_area(v):
+    if v is None or pd.isna(v): return "-"
+    return f"{v:.1f} м²"
+
+def fmt_prob(v):
+    if v is None or pd.isna(v): return "-"
+    return f"{float(v) * 100:.0f}%"
+
+def _first_notna(row, cols, default=None):
+    for c in cols:
+        if row is not None and c in row.index and pd.notna(row.get(c)):
+            return row.get(c)
+    return default
 
 def kpi_card(label, value, delta=None, delta_class="neutral"):
     dhtml = (
@@ -154,7 +180,7 @@ def find_segment_with_fallback(sel_region, sel_okrug, sel_class, sel_proj_id, se
     if sel_room:
         sid, lvl = find_segment(sel_region, sel_okrug, sel_class, sel_proj_id, None)
         if _has_dashboard_data(sid):
-            return sid, lvl, f"Нет данных для выбранной комнатности. Расчёт на уровне: **{lvl}**."
+            return sid, lvl, f"Нет данных для выбранной комнатности. Расчет на уровне: **{lvl}**."
 
     if sel_proj_id:
         for _args in [
@@ -163,7 +189,7 @@ def find_segment_with_fallback(sel_region, sel_okrug, sel_class, sel_proj_id, se
         ]:
             sid, lvl = find_segment(*_args)
             if _has_dashboard_data(sid):
-                return sid, lvl, f"Для проекта нет расчётных данных. Расчёт на уровне: **{lvl}**."
+                return sid, lvl, f"Для выбранного жилого комплекса нет отдельного проектного прогноза. KPI рассчитаны на ближайшем доступном уровне: **{lvl}**."
 
     if sel_class:
         for _args in [
@@ -174,7 +200,7 @@ def find_segment_with_fallback(sel_region, sel_okrug, sel_class, sel_proj_id, se
             if _has_dashboard_data(sid):
                 return sid, lvl, (
                     f"Класс «{sel_class}» не найден в данном разрезе. "
-                    f"Расчёт на уровне: **{lvl}**."
+                    f"Расчет на уровне: **{lvl}**."
                 )
 
     if sel_okrug:
@@ -182,13 +208,13 @@ def find_segment_with_fallback(sel_region, sel_okrug, sel_class, sel_proj_id, se
         if _has_dashboard_data(sid):
             return sid, lvl, (
                 f"Данные по округу «{sel_okrug}» недоступны. "
-                f"Расчёт на уровне: **{lvl}**."
+                f"Расчет на уровне: **{lvl}**."
             )
 
     if sel_region and (sel_okrug or sel_class or sel_proj_id):
         sid, lvl = find_segment(sel_region, None, None, None, None)
         if _has_dashboard_data(sid):
-            return sid, lvl, f"Точный сегмент не найден. Расчёт на уровне: **{lvl}**."
+            return sid, lvl, f"Точный сегмент не найден. Расчет на уровне: **{lvl}**."
 
     return None, None, None
 
@@ -205,6 +231,51 @@ PROJ_ID_TO_NAME = dict(zip(
     _proj_lkp["project_group_id"].astype(str),
     _proj_lkp["project_group_name"].astype(str),
 ))
+
+def _is_bad_project_name(x) -> bool:
+    if pd.isna(x):
+        return True
+    s = str(x).strip()
+    if s == "":
+        return True
+    low = s.lower()
+    if low in {"nan", "none", "null", "-", "без названия", "неизвестно"}:
+        return True
+    if s.isdigit() and len(s) >= 5:
+        return True
+    return False
+
+_BAD_PROJECT_IDS = set(
+    _map_obj_all.loc[
+        _map_obj_all["project_group_name"].apply(_is_bad_project_name),
+        "project_group_id",
+    ]
+    .dropna()
+    .astype(str)
+    .unique()
+)
+
+if _BAD_PROJECT_IDS:
+    _map_obj_all = _map_obj_all[
+        ~_map_obj_all["project_group_id"].astype(str).isin(_BAD_PROJECT_IDS)
+    ].copy()
+    _comp_all = _comp_all[
+        ~_comp_all["project_group_id"].astype(str).isin(_BAD_PROJECT_IDS)
+    ].copy()
+
+    _proj_lkp = (
+        _map_obj_all[["project_group_id", "project_group_name"]]
+        .dropna(subset=["project_group_id", "project_group_name"])
+        .drop_duplicates()
+    )
+    PROJ_NAME_TO_ID = dict(zip(
+        _proj_lkp["project_group_name"].astype(str),
+        _proj_lkp["project_group_id"].astype(str),
+    ))
+    PROJ_ID_TO_NAME = dict(zip(
+        _proj_lkp["project_group_id"].astype(str),
+        _proj_lkp["project_group_name"].astype(str),
+    ))
 
 MIN_PROJECT_Q_BASE = 10.0
 
@@ -233,14 +304,27 @@ st.sidebar.markdown(
 )
 
 sel_period = st.sidebar.selectbox(
-    "Период анализа", PERIOD_OPTIONS,
-    index=PERIOD_OPTIONS.index(DEFAULT_PERIOD), key="f_period",
+    "Прогнозируемый месяц", PERIOD_OPTIONS,
+    index=PERIOD_OPTIONS.index(DEFAULT_PERIOD) if DEFAULT_PERIOD in PERIOD_OPTIONS else 0,
+    key="f_period",
+    help="Месяц, на который строится прогноз. Например, май 2025 рассчитывается по данным апреля 2025 и историческим lag/rolling-признакам.",
 )
 
 scopes    = _scopes_all[_scopes_all["period_label"] == sel_period].copy()
 scenarios = _scenarios_all[_scenarios_all["period_label"] == sel_period].copy()
 map_obj   = _map_obj_all[_map_obj_all["period_label"] == sel_period].copy()
 comp      = _comp_all[_comp_all["period_label"] == sel_period].copy()
+
+_forecast_period_label = (
+    scopes["forecast_period_label"].dropna().iloc[0]
+    if "forecast_period_label" in scopes.columns and scopes["forecast_period_label"].notna().any()
+    else sel_period
+)
+_source_month_label = (
+    scopes["source_month_label"].dropna().iloc[0]
+    if "source_month_label" in scopes.columns and scopes["source_month_label"].notna().any()
+    else "-"
+)
 
 st.sidebar.markdown("<hr style='margin:6px 0 10px'>", unsafe_allow_html=True)
 
@@ -363,6 +447,39 @@ else:
 st.sidebar.markdown("<div style='height:24px'></div>", unsafe_allow_html=True)
 st.sidebar.button("Сбросить фильтры", use_container_width=True, on_click=reset_filters)
 
+
+
+def _get_prev_q_base_for_segment(segment_id, current_period_label):
+    """Q_base предыдущего прогнозируемого месяца для того же segment_id."""
+    if not segment_id or "period_label" not in _scopes_all.columns:
+        return None, None
+
+    cur_meta = _period_meta[_period_meta["period_label"].astype(str) == str(current_period_label)].copy()
+    if cur_meta.empty or "forecast_month" not in cur_meta.columns:
+        return None, None
+
+    cur_month = pd.to_datetime(cur_meta["forecast_month"].iloc[0], errors="coerce")
+    if pd.isna(cur_month):
+        return None, None
+
+    prev_meta = _period_meta[
+        pd.to_datetime(_period_meta["forecast_month"], errors="coerce") < cur_month
+    ].sort_values("forecast_month")
+
+    if prev_meta.empty:
+        return None, None
+
+    for _, r in prev_meta.iloc[::-1].iterrows():
+        prev_label = str(r["period_label"])
+        prev_rows = _scopes_all[
+            (_scopes_all["period_label"].astype(str) == prev_label) &
+            (_scopes_all["segment_id"].astype(str) == str(segment_id))
+        ]
+        if not prev_rows.empty and pd.notna(prev_rows.iloc[0].get("Q_base_m2")):
+            return float(prev_rows.iloc[0]["Q_base_m2"]), prev_label
+
+    return None, None
+
 if seg_row is not None and my_price is not None:
     q0       = float(seg_row["Q_base_m2"]) if pd.notna(seg_row["Q_base_m2"]) else None
     beta     = float(seg_row["beta_assigned"]) if pd.notna(seg_row["beta_assigned"]) else None
@@ -376,7 +493,31 @@ else:
 
 rev_base      = (p0 * q0)        if (p0 is not None and q0 is not None)            else None
 rev_sc        = (my_price * q_sc) if (my_price is not None and q_sc is not None)    else None
-rev_delta_pct = ((rev_sc / rev_base) - 1) * 100 if (rev_base and rev_base > 0 and rev_sc is not None) else None
+
+p0_ui = round(p0) if p0 is not None and pd.notna(p0) else None
+q0_ui = round(q0) if q0 is not None and pd.notna(q0) else None
+q_sc_ui = round(q_sc) if q_sc is not None and pd.notna(q_sc) else None
+
+rev_base_ui = (p0_ui * q0_ui) if (p0_ui is not None and q0_ui is not None) else None
+rev_sc_ui = (my_price * q_sc_ui) if (my_price is not None and q_sc_ui is not None) else None
+rev_delta_pct = ((rev_sc_ui / rev_base_ui) - 1) * 100 if (rev_base_ui and rev_base_ui > 0 and rev_sc_ui is not None) else None
+
+_prev_q_base, _prev_q_label = _get_prev_q_base_for_segment(seg_id, sel_period) if seg_id else (None, None)
+if q0 is not None and _prev_q_base is not None and _prev_q_base > 0:
+    _q_dyn_pct = (q0 / _prev_q_base - 1) * 100
+    if _q_dyn_pct > 3:
+        _q_dyn_label = "рост"
+        _q_dyn_class = "positive"
+    elif _q_dyn_pct < -3:
+        _q_dyn_label = "снижение"
+        _q_dyn_class = "negative"
+    else:
+        _q_dyn_label = "стабильность"
+        _q_dyn_class = "neutral"
+else:
+    _q_dyn_pct = None
+    _q_dyn_label = "недоступно"
+    _q_dyn_class = "neutral"
 
 comp_row = None
 if sel_proj_id and sel_room:
@@ -461,41 +602,110 @@ _mkt_median_price = (
     else None
 )
 
+_offer_wavg_price = p0
+_offer_median_price = (
+    float(seg_row["P_median_base"])
+    if seg_row is not None and "P_median_base" in seg_row.index and pd.notna(seg_row.get("P_median_base"))
+    else _mkt_median_price
+)
+
+
+def _get_current_supply_metrics():
+    """Лоты и средняя площадь по текущему выбранному разрезу на базе предложения."""
+    df = comp.copy()
+    if _eff_region:
+        df = df[df["macro_region"].astype(str) == _eff_region]
+    if _eff_okrug:
+        df = df[df["okrug"].astype(str) == _eff_okrug]
+    if _mkt_eff_class:
+        df = df[df["project_class"].astype(str) == _mkt_eff_class]
+    if sel_proj_id:
+        df = df[df["project_group_id"].astype(str) == str(sel_proj_id)]
+    if sel_room:
+        df = df[df["room_group"].astype(str) == str(sel_room)]
+
+    n_lots = pd.to_numeric(df.get("n_lots", pd.Series(dtype=float)), errors="coerce").fillna(0).sum()
+    supply_m2 = pd.to_numeric(df.get("supply_m2", pd.Series(dtype=float)), errors="coerce").fillna(0).sum()
+    avg_area = supply_m2 / n_lots if n_lots > 0 else np.nan
+    return n_lots, supply_m2, avg_area
+
+_n_lots_current, _supply_m2_current, _avg_area_current = _get_current_supply_metrics()
+
 
 st.title("Дашборд эластичности спроса на квартиры")
 
-with st.expander("Как читать дашборд", expanded=False):
-    st.markdown(
-        "**Шаг 1.** Выберите **Период анализа** в боковой панели - данные рассчитаны "
-        "для трёх скользящих 3-месячных окон (янв-мар, фев-апр, мар-май 2025).\n\n"
-        "**Шаг 2.** Задайте фильтры по уровням: Регион → Округ → Класс → Жилой комплекс → "
-        "Комнатность. Фильтры взаимозависимы - каждый последующий сужает список опций. "
-        "Расчёт доступен для **любого уровня агрегации**, выбирать все уровни не обязательно.\n\n"
-        "**Шаг 3.** Дашборд автоматически определит **рыночный разрез** (segment_level) "
-        "и покажет метрики для него. Если индивидуальных данных нет - включится fallback "
-        "на более широкий уровень с соответствующим предупреждением.\n\n"
-        "**Шаг 4.** Передвиньте слайдер **Плановая цена** - появится сценарный расчёт.\n\n"
-        "---\n"
-        "| Метрика | Что означает |\n"
-        "|---|---|\n"
-        "| **Q_base** | Базовый прогноз спроса (м²/мес.) для выбранного разреза - "
-        "среднее предсказание LightGBM за период |\n"
-        "| **Сценарный спрос** | Прогноз спроса при выбранной плановой цене: "
-        "Q = Q_base × (1 + ΔP)^β |\n"
-        "| **P_base** | Средняя взвешенная цена предложения в сегменте за период |\n"
-        "| **β (OLS)** | Коэффициент эластичности спроса по цене: при изменении цены "
-        "на 1% спрос меняется на β% |\n"
-        "| **DML** | Альтернативная оценка β методом двойного машинного обучения - "
-        "robustness-check, не основная модель |\n"
-        "| **Средневзвешенная цена рынка** | Средняя цена конкурентов, взвешенная "
-        "по объёму предложения (м²) |\n"
-        "| **Медиана рынка** | Срединная цена среди проектов в выбранном разрезе |\n"
-        "| **Ценовой перцентиль** | Доля объектов на рынке дешевле плановой цены |\n"
-        "| **Базовая выручка** | P_base × Q_base - ожидаемая выручка при текущей цене |\n"
-        "| **Сценарная выручка** | Плановая цена × Сценарный спрос |\n\n"
-        "> Спрос может снижаться при росте цены, но **выручка при этом может расти** - "
-        "именно это соотношение является ключевым для ценовой стратегии девелопера."
-    )
+with st.expander("Как использовать дашборд", expanded=False):
+    st.markdown("""
+**Назначение дашборда.**  
+Дашборд показывает прогноз спроса на квартиры на выбранный месяц и позволяет оценить, как изменение плановой цены влияет на спрос и выручку через коэффициент эластичности.
+
+**1. Выберите прогнозируемый месяц и рыночный разрез.**  
+Можно выбрать регион, округ, класс, жилой комплекс и комнатность. Фильтры взаимосвязаны: можно начинать как с региона/класса, так и с конкретного жилого комплекса.  
+Метрики предложения считаются по подготовленной базе предложения: количество лотов, объем предложения, средняя площадь, средневзвешенная и медианная цена предложения.
+
+**2. Интерпретируйте верхние карточки.**  
+`Q_base` — базовый прогноз спроса модели на выбранный месяц.  
+`P_base` — средневзвешенная цена предложения выбранного разреза.  
+Базовая выручка считается как `P_base × Q_base`.  
+Плановая цена задается слайдером и используется только для сценарного расчета: она не меняет базовый прогноз `Q_base`.
+
+**3. Оцените сценарный эффект цены.**  
+Сценарный спрос рассчитывается по формуле:
+
+`Q_сценарный = Q_base × (P_plan / P_base)^β`
+
+Карточки **«Сценарный спрос»** и **«Сценарная выручка»** показывают результат при выбранной плановой цене.  
+Кривая эластичности показывает, как спрос меняется при разных изменениях цены, а таблица **«Готовые сценарии»** показывает стандартные ценовые шоки от -30% до +30%.
+
+**4. Используйте карту для анализа предложения и окружения.**  
+Карта отображает объекты предложения на уровне жилых комплексов. Если выбрана комнатность, на карте остаются жилые комплексы, где есть предложения этой комнатности, а цена, объем предложения и количество лотов в подсказке считаются по выбранной комнатности.  
+Важно: наличие объекта на карте означает, что он есть в подготовленной базе предложения, но не гарантирует отдельный проектный прогноз спроса. Прогноз строится только для уровней, где есть расчетная история спроса; если проектного прогноза нет, KPI рассчитываются на ближайшем доступном уровне агрегации.
+
+**Коротко:**  
+карточки предложения показывают, что есть на рынке; `Q_base` показывает, сколько м² модель ожидает продать; сценарный блок показывает, что изменится при другой цене; карта помогает увидеть рыночное окружение.
+""")
+
+if seg_row is not None:
+    with st.expander("Методология расчета метрик и сценариев", expanded=False):
+        _ratio = (my_price / p0) if (my_price is not None and p0 not in [None, 0]) else float("nan")
+        _scenario_price = p0
+        _scenario_dq = 0.0
+        _scenario_rev_delta = 0.0
+        _m_qp10 = _first_notna(seg_row, ["Q_p10_m2", "Q_p10"])
+        _m_qp50 = _first_notna(seg_row, ["Q_p50_m2", "Q_p50"])
+        _m_qp90 = _first_notna(seg_row, ["Q_p90_m2", "Q_p90"])
+        _m_range_result = (
+            f"{fmt_m2(_m_qp10)} — {fmt_m2(_m_qp90)}; P50 {fmt_m2(_m_qp50)}"
+            if any(pd.notna(x) for x in [_m_qp10, _m_qp50, _m_qp90])
+            else "-"
+        )
+        _rows = [
+            {"Блок": "KPI", "Показатель": "Базовый спрос", "Формула": "Q_base", "Подстановка": fmt_m2(q0), "Результат": fmt_m2(q0)},
+            {"Блок": "KPI", "Показатель": "Прогнозная динамика спроса", "Формула": "Q_base / Q_base_prev − 1", "Подстановка": f"{fmt_m2(q0)} / {fmt_m2(_prev_q_base)} − 1" if _prev_q_base else "-", "Результат": f"{_q_dyn_label}; {fmt_pct(_q_dyn_pct)}" if _q_dyn_pct is not None else "-"},
+            {"Блок": "KPI", "Показатель": "Диапазон базового спроса", "Формула": "P10 / P50 / P90", "Подстановка": "квантильные прогнозы базового спроса", "Результат": _m_range_result},
+            {"Блок": "KPI", "Показатель": "Объем предложения", "Формула": "supply_m2", "Подстановка": "сумма площадей лотов в предложении выбранного разреза", "Результат": fmt_m2(_supply_m2_current)},
+            {"Блок": "KPI", "Показатель": "Количество лотов", "Формула": "n_lots", "Подстановка": "количество квартир/лотов в предложении выбранного разреза", "Результат": fmt_int(_n_lots_current)},
+            {"Блок": "KPI", "Показатель": "Средняя площадь", "Формула": "supply_m2 / n_lots", "Подстановка": f"{fmt_m2(_supply_m2_current)} / {fmt_int(_n_lots_current)}", "Результат": fmt_area(_avg_area_current)},
+            {"Блок": "KPI", "Показатель": "Средневзвешенная цена предложения (P_base)", "Формула": "weighted_offer_price_m2", "Подстановка": fmt_price(p0), "Результат": fmt_price(p0)},
+            {"Блок": "KPI", "Показатель": "Медиана цены предложения", "Формула": "median_offer_price_m2", "Подстановка": fmt_price(_offer_median_price), "Результат": fmt_price(_offer_median_price)},
+            {"Блок": "KPI", "Показатель": "Базовая выручка", "Формула": "P_base × Q_base", "Подстановка": f"{fmt_price(p0_ui)} × {fmt_m2(q0_ui)}", "Результат": fmt_mln(rev_base_ui)},
+            {"Блок": "KPI", "Показатель": "Плановая цена", "Формула": "P_plan (слайдер)", "Подстановка": fmt_price(my_price), "Результат": fmt_price(my_price)},
+            {"Блок": "KPI", "Показатель": "Отклонение от средневзвешенной цены", "Формула": "P_plan / P_base − 1", "Подстановка": f"{fmt_price(my_price)} / {fmt_price(p0)} − 1", "Результат": fmt_pct(price_delta_pct)},
+            {"Блок": "KPI", "Показатель": "Сценарный спрос", "Формула": "Q_base × (P_plan/P_base)^β", "Подстановка": f"{fmt_m2(q0)} × ({_ratio:.4f})^{beta:.3f}" if (pd.notna(_ratio) and beta is not None and pd.notna(beta)) else "-", "Результат": fmt_m2(q_sc)},
+            {"Блок": "KPI", "Показатель": "Сценарная выручка", "Формула": "P_plan × Q_scenario", "Подстановка": f"{fmt_price(my_price)} × {fmt_m2(q_sc_ui)}", "Результат": fmt_mln(rev_sc_ui)},
+            {"Блок": "KPI", "Показатель": "Эластичность OLS (β)", "Формула": "β", "Подстановка": BETA_SOURCE_LABEL.get(beta_src or "", beta_src or ""), "Результат": f"{beta:.3f}" if beta is not None and pd.notna(beta) else "-"},
+            {"Блок": "Готовые сценарии", "Показатель": "Изм. цены, %", "Формула": "ΔP", "Подстановка": "стандартный ценовой шок: -30% ... +30%", "Результат": "выбранная строка сценария"},
+            {"Блок": "Готовые сценарии", "Показатель": "Цена сценария", "Формула": "P_base × (1 + ΔP)", "Подстановка": "для 0%: P_base × 1", "Результат": fmt_price(_scenario_price)},
+            {"Блок": "Готовые сценарии", "Показатель": "Базовый спрос", "Формула": "Q_base", "Подстановка": fmt_m2(q0), "Результат": fmt_m2(q0)},
+            {"Блок": "Готовые сценарии", "Показатель": "Сценарный спрос", "Формула": "Q_base × (Цена сценария/P_base)^β", "Подстановка": "для 0%: Q_base × 1^β", "Результат": fmt_m2(q0)},
+            {"Блок": "Готовые сценарии", "Показатель": "Изм. спроса, %", "Формула": "Q_scenario / Q_base − 1", "Подстановка": "для 0%: Q_base / Q_base − 1", "Результат": fmt_pct(_scenario_dq)},
+            {"Блок": "Готовые сценарии", "Показатель": "Базовая выручка", "Формула": "P_base × Q_base", "Подстановка": f"{fmt_price(p0_ui)} × {fmt_m2(q0_ui)}", "Результат": fmt_mln(rev_base_ui)},
+            {"Блок": "Готовые сценарии", "Показатель": "Сценарная выручка", "Формула": "Цена сценария × Q_scenario", "Подстановка": f"{fmt_price(p0_ui)} × {fmt_m2(q0_ui)}", "Результат": fmt_mln(rev_base_ui)},
+            {"Блок": "Готовые сценарии", "Показатель": "Изм. выручки, %", "Формула": "Revenue_scenario / Revenue_base − 1", "Подстановка": "для 0%: Rev_base / Rev_base − 1", "Результат": fmt_pct(_scenario_rev_delta)},
+        ]
+        import pandas as _pd_tbl
+        st.dataframe(_pd_tbl.DataFrame(_rows), use_container_width=True, hide_index=True)
+
 
 _active_label = " · ".join(filter(None, [
     sel_region, sel_okrug, sel_class, sel_proj_name,
@@ -517,66 +727,74 @@ elif seg_row is None and any([sel_region, sel_okrug, sel_class, sel_proj_id, sel
 
 _KPI_GAP = "<div style='height:12px'></div>"
 
-k1, k2, k3 = st.columns(3)
+if _offer_wavg_price and my_price and _offer_wavg_price > 0:
+    _prem = (my_price - _offer_wavg_price) / _offer_wavg_price * 100
+else:
+    _prem = None
+
+_pctl = None
+if my_price and any([sel_region, sel_okrug, sel_class, sel_proj_id, sel_room]):
+    if sel_room:
+        _pctl_df = comp.copy()
+        if _eff_region:     _pctl_df = _pctl_df[_pctl_df["macro_region"].astype(str) == _eff_region]
+        if _eff_okrug:      _pctl_df = _pctl_df[_pctl_df["okrug"].astype(str) == _eff_okrug]
+        if _mkt_eff_class:  _pctl_df = _pctl_df[_pctl_df["project_class"].astype(str) == _mkt_eff_class]
+        if sel_proj_id:     _pctl_df = _pctl_df[_pctl_df["project_group_id"].astype(str) != str(sel_proj_id)]
+        _pctl_df = _pctl_df[_pctl_df["room_group"].astype(str) == str(sel_room)]
+        _pctl_prices = _pctl_df["price_w_avg"].dropna()
+    else:
+        _pctl_df = map_obj.copy()
+        if _eff_region:     _pctl_df = _pctl_df[_pctl_df["macro_region"].astype(str) == _eff_region]
+        if _eff_okrug:      _pctl_df = _pctl_df[_pctl_df["okrug"].astype(str) == _eff_okrug]
+        if _mkt_eff_class:  _pctl_df = _pctl_df[_pctl_df["project_class"].astype(str) == _mkt_eff_class]
+        if sel_proj_id:     _pctl_df = _pctl_df[_pctl_df["project_group_id"].astype(str) != str(sel_proj_id)]
+        _pctl_prices = _pctl_df["price_w_avg"].dropna()
+    if len(_pctl_prices) >= 2:
+        _pctl = float((_pctl_prices < my_price).sum() / len(_pctl_prices) * 100)
+
+k1, k2, k3, k4 = st.columns(4)
 with k1:
-    kpi_card("Базовый спрос сегмента", fmt_m2(q0))
+    kpi_card("Базовый спрос сегмента", fmt_m2(q0), "прогноз на месяц, Delta LGB", "neutral")
 with k2:
+    kpi_card("Объём предложения", fmt_m2(_supply_m2_current), "сумма площадей лотов", "neutral")
+with k3:
+    kpi_card("Количество лотов", fmt_int(_n_lots_current), "лоты в предложении", "neutral")
+with k4:
+    kpi_card("Средняя площадь", fmt_area(_avg_area_current), "м² на лот", "neutral")
+
+st.markdown(_KPI_GAP, unsafe_allow_html=True)
+
+k5, k6, k7, k8 = st.columns(4)
+with k5:
+    kpi_card("Базовая выручка / мес.", fmt_mln(rev_base_ui), "P_base × Q_base", "neutral")
+with k6:
+    kpi_card("Средневзвешенная цена предложения", fmt_price(_offer_wavg_price), "P_base", "neutral")
+with k7:
+    kpi_card("Медиана цены предложения", fmt_price(_offer_median_price), None, "neutral")
+with k8:
     _dc = "positive" if (dq_pct or 0) > 0.05 else ("negative" if (dq_pct or 0) < -0.05 else "neutral")
     _dq_label = f"{fmt_pct(dq_pct)} к базовому спросу" if dq_pct is not None else None
     kpi_card("Сценарный спрос", fmt_m2(q_sc), _dq_label, _dc)
-with k3:
+
+st.markdown(_KPI_GAP, unsafe_allow_html=True)
+
+k9, k10, k11, k12 = st.columns(4)
+with k9:
+    _p_dc = "positive" if (price_delta_pct or 0) > 0.05 else ("negative" if (price_delta_pct or 0) < -0.05 else "neutral")
+    _p_delta = f"{price_delta_pct:+.1f}% к P_base" if my_price else None
+    kpi_card("Плановая цена", fmt_price(my_price) if my_price else "-", _p_delta, _p_dc)
+with k10:
+    _rdc = "positive" if (rev_delta_pct or 0) > 0.05 else ("negative" if (rev_delta_pct or 0) < -0.05 else "neutral")
+    _rd_label = f"{fmt_pct(rev_delta_pct)} к базовой выручке" if rev_delta_pct is not None else None
+    kpi_card("Сценарная выручка / мес.", fmt_mln(rev_sc_ui), _rd_label, _rdc)
+with k11:
+    _pc = "negative" if (_prem or 0) > 5 else ("positive" if (_prem or 0) < -5 else "neutral")
+    _pctl_label = f"ценовой перцентиль: {_pctl:.0f}%" if _pctl is not None else None
+    kpi_card("Отклонение от средневзвешенной цены", fmt_pct(_prem), _pctl_label, _pc)
+with k12:
     _beta_str = f"{beta:.3f}" if beta is not None and pd.notna(beta) else "-"
     _src_lbl  = BETA_SOURCE_LABEL.get(beta_src or "", beta_src or "")[:28]
     kpi_card("Эластичность OLS (β)", _beta_str, _src_lbl if beta_src else None, "neutral")
-
-st.markdown(_KPI_GAP, unsafe_allow_html=True)
-
-k4, k5, k6 = st.columns(3)
-with k4:
-    _p_dc = "positive" if (price_delta_pct or 0) > 0.05 else ("negative" if (price_delta_pct or 0) < -0.05 else "neutral")
-    _p_delta = f"{price_delta_pct:+.1f}% к средней цене сегмента" if my_price else None
-    kpi_card("Плановая цена", fmt_price(my_price) if my_price else "-", _p_delta, _p_dc)
-with k5:
-    kpi_card("Средневзвешенная цена рынка", fmt_price(_mkt_price))
-with k6:
-    kpi_card("Медиана цены рынка", fmt_price(_mkt_median_price))
-
-st.markdown(_KPI_GAP, unsafe_allow_html=True)
-
-k7, k8, k9 = st.columns(3)
-with k7:
-    if _mkt_price and my_price and _mkt_price > 0:
-        _prem = (my_price - _mkt_price) / _mkt_price * 100
-    else:
-        _prem = None
-    _pctl = None
-    if my_price and any([sel_region, sel_okrug, sel_class, sel_proj_id, sel_room]):
-        if sel_room:
-            _pctl_df = comp.copy()
-            if _eff_region:     _pctl_df = _pctl_df[_pctl_df["macro_region"].astype(str) == _eff_region]
-            if _eff_okrug:      _pctl_df = _pctl_df[_pctl_df["okrug"].astype(str) == _eff_okrug]
-            if _mkt_eff_class:  _pctl_df = _pctl_df[_pctl_df["project_class"].astype(str) == _mkt_eff_class]
-            if sel_proj_id:     _pctl_df = _pctl_df[_pctl_df["project_group_id"].astype(str) != str(sel_proj_id)]
-            _pctl_df = _pctl_df[_pctl_df["room_group"].astype(str) == str(sel_room)]
-            _pctl_prices = _pctl_df["price_w_avg"].dropna()
-        else:
-            _pctl_df = map_obj.copy()
-            if _eff_region:     _pctl_df = _pctl_df[_pctl_df["macro_region"].astype(str) == _eff_region]
-            if _eff_okrug:      _pctl_df = _pctl_df[_pctl_df["okrug"].astype(str) == _eff_okrug]
-            if _mkt_eff_class:  _pctl_df = _pctl_df[_pctl_df["project_class"].astype(str) == _mkt_eff_class]
-            if sel_proj_id:     _pctl_df = _pctl_df[_pctl_df["project_group_id"].astype(str) != str(sel_proj_id)]
-            _pctl_prices = _pctl_df["price_w_avg"].dropna()
-        if len(_pctl_prices) >= 2:
-            _pctl = float((_pctl_prices < my_price).sum() / len(_pctl_prices) * 100)
-    _pc = "negative" if (_prem or 0) > 5 else ("positive" if (_prem or 0) < -5 else "neutral")
-    _pctl_label = f"ценовой перцентиль: {_pctl:.0f}%" if _pctl is not None else None
-    kpi_card("Отклонение от рыночной цены", fmt_pct(_prem), _pctl_label, _pc)
-with k8:
-    kpi_card("Базовая выручка / мес.", fmt_mln(rev_base), "средняя цена сегмента × базовый спрос", "neutral")
-with k9:
-    _rdc = "positive" if (rev_delta_pct or 0) > 0.05 else ("negative" if (rev_delta_pct or 0) < -0.05 else "neutral")
-    _rd_label = f"{fmt_pct(rev_delta_pct)} к базовой выручке" if rev_delta_pct is not None else None
-    kpi_card("Сценарная выручка / мес.", fmt_mln(rev_sc), _rd_label, _rdc)
 
 st.markdown(_KPI_GAP, unsafe_allow_html=True)
 
@@ -588,7 +806,7 @@ if q_sc is not None and dq_pct is not None and my_price is not None:
     )
     if rev_delta_pct is not None:
         _r_dir = "увеличивается" if rev_delta_pct > 0 else "снижается"
-        _interp += f" Ожидаемая выручка при этом {_r_dir} на **{abs(rev_delta_pct):.1f}%** ({fmt_mln(rev_sc)})."
+        _interp += f" Ожидаемая выручка при этом {_r_dir} на **{abs(rev_delta_pct):.1f}%** ({fmt_mln(rev_sc_ui)})."
     st.info(_interp)
 
 if my_price is not None and abs(price_delta_pct) >= 20:
@@ -603,15 +821,22 @@ if q0 is not None and q0 < 10:
         f"Q_base = {q0:.1f} м² - очень низкий прогнозный спрос для этого сегмента. "
         "Интерпретируйте сценарные результаты осторожно."
     )
+
+_q_p10 = _q_p50 = _q_p90 = None
+if seg_row is not None:
+    _q_p10 = _first_notna(seg_row, ["Q_p10_m2", "Q_p10"])
+    _q_p50 = _first_notna(seg_row, ["Q_p50_m2", "Q_p50"])
+    _q_p90 = _first_notna(seg_row, ["Q_p90_m2", "Q_p90"])
+
 st.markdown("")
 
-col_left, col_right = st.columns([0.56, 0.44], gap="large")
+col_left, col_right = st.columns([0.64, 0.36], gap="large")
 
 with col_left:
-    st.markdown("### Спрос сегмента при изменении цены")
+    st.markdown("### Кривая эластичности спроса")
     st.markdown(
         '<div class="block-note">'
-        'Кривая сценарного спроса Q = Q_base × (1 + ΔP)<sup>β</sup>.</div>',
+        'Кривая показывает, как сценарный спрос меняется при изменении цены: Q = Q_base × (P_plan / P_base)<sup>β</sup>.</div>',
         unsafe_allow_html=True,
     )
     if seg_row is None or my_price is None:
@@ -626,21 +851,21 @@ with col_left:
             mode="lines", name=f"Кривая спроса (OLS, β={beta:.3f})",
             line=dict(color="#2c7bb6", width=2.6),
         ))
+        fig.add_vline(x=0, line_dash="dot", line_color="#8c8c8c", line_width=1.4)
         fig.add_trace(go.Scatter(
-            x=sh * 100,
-            y=[q0 * (1 + s) ** BETA_DML / 1000 for s in sh],
-            mode="lines", name=f"Альтернативная оценка (DML, β={BETA_DML:.3f})",
-            line=dict(color="#9e9e9e", width=1.6, dash="dash"),
+            x=[None], y=[None], mode="lines",
+            name="Средневзвешенная цена предложения (P_base)",
+            line=dict(color="#8c8c8c", width=1.4, dash="dot"),
+            showlegend=True,
         ))
-        fig.add_vline(x=0, line_dash="dot", line_color="#aaa", line_width=1.2)
-        if _mkt_price and p0 and p0 > 0:
-            _mkt_delta = (_mkt_price - p0) / p0 * 100
-            fig.add_vline(x=_mkt_delta, line_dash="dot",
-                          line_color="#e8a838", line_width=1.5)
+        if _offer_median_price and p0 and p0 > 0:
+            _offer_med_delta = (_offer_median_price - p0) / p0 * 100
+            fig.add_vline(x=_offer_med_delta, line_dash="dash",
+                          line_color="#f28e2b", line_width=1.8)
             fig.add_trace(go.Scatter(
                 x=[None], y=[None], mode="lines",
-                name="Средневзвешенная цена рынка",
-                line=dict(color="#e8a838", width=1.5, dash="dot"),
+                name="Медиана цены предложения",
+                line=dict(color="#f28e2b", width=1.8, dash="dash"),
                 showlegend=True,
             ))
         fig.add_trace(go.Scatter(
@@ -656,7 +881,7 @@ with col_left:
             xaxis_title="Изменение цены, %",
             yaxis_title="Спрос, тыс. м²",
             xaxis=dict(ticksuffix="%"),
-            height=400,
+            height=520,
             margin=dict(l=20, r=20, t=10, b=20),
             legend=dict(x=0.98, y=0.98, xanchor="right", yanchor="top",
                         bgcolor="rgba(255,255,255,.86)",
@@ -666,45 +891,78 @@ with col_left:
         st.plotly_chart(fig, use_container_width=True)
 
 with col_right:
+    st.markdown("### Базовый прогноз")
+    if seg_row is not None:
+        _dyn_sub = (
+            f"Q_base к предыдущему месяцу: {fmt_pct(_q_dyn_pct)}"
+            if _q_dyn_pct is not None
+            else "предыдущий месяц недоступен"
+        )
+        st.markdown(
+            f"""
+            <div class="kpi-card" style="height:118px; margin-bottom:12px;">
+                <div class="kpi-label">Прогнозная динамика спроса</div>
+                <div class="kpi-value">{_q_dyn_label}</div>
+                <div class="kpi-delta kpi-delta-{_q_dyn_class}">{_dyn_sub}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        if any(pd.notna(x) for x in [_q_p10, _q_p50, _q_p90]):
+            st.markdown(
+                f"""
+                <div class="kpi-card" style="height:118px; margin-bottom:18px;">
+                    <div class="kpi-label">Диапазон базового спроса</div>
+                    <div class="kpi-value">{fmt_m2(_q_p10)} — {fmt_m2(_q_p90)}</div>
+                    <div class="kpi-delta kpi-delta-neutral">
+                        P10 {fmt_m2(_q_p10)} · P50 {fmt_m2(_q_p50)} · P90 {fmt_m2(_q_p90)}
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+    else:
+        st.info("Выберите фильтры в боковой панели.")
+
     st.markdown("### Позиция плановой цены")
     _mkt_src = _mkt_stats.get("source", "рынок") if _mkt_stats else "рынок"
     st.markdown(
-        '<div class="block-note">Плановая цена на фоне рыночного диапазона цен '
+        '<div class="block-note">Плановая цена на фоне диапазона цен предложения '
         'в выбранном разрезе.</div>',
         unsafe_allow_html=True,
     )
     if my_price is None or seg_row is None:
         st.info("Выберите фильтры в боковой панели.")
     else:
-        _mn  = _mkt_stats.get("min")
-        _mx  = _mkt_stats.get("max")
-        _med = _mkt_stats.get("median")
-        _mn  = float(_mn)  if _mn  is not None and pd.notna(_mn)  else None
-        _mx  = float(_mx)  if _mx  is not None and pd.notna(_mx)  else None
-        _med = float(_med) if _med is not None and pd.notna(_med) else None
-        if _mn is not None and _mx is not None and _mx > _mn:
+        _vals = [v for v in [p0, _offer_median_price, my_price] if v is not None and pd.notna(v)]
+        if len(_vals) >= 2:
+            _mn = max(50_000.0, min(_vals) * 0.85)
+            _mx = max(_vals) * 1.15
+            if _mx <= _mn:
+                _mx = _mn * 1.25
             fig_pos = go.Figure()
             fig_pos.add_trace(go.Bar(
-                y=["Рынок"], x=[(_mx - _mn) / 1000], base=[_mn / 1000],
+                y=["Предложение"], x=[(_mx - _mn) / 1000], base=[_mn / 1000],
                 orientation="h", marker_color="rgba(44,123,182,.18)",
                 marker_line_width=0, showlegend=False, hoverinfo="skip",
             ))
-            if _med is not None:
+            if _offer_median_price is not None and pd.notna(_offer_median_price):
                 fig_pos.add_trace(go.Scatter(
-                    y=["Рынок"], x=[_med / 1000], mode="markers",
-                    name=f"Медиана рынка ({_med/1000:.0f}k)",
-                    marker=dict(size=16, color="#e8a838", symbol="line-ns",
-                                line=dict(width=3, color="#e8a838")),
+                    y=["Предложение"], x=[_offer_median_price / 1000], mode="markers",
+                    name=f"Медиана цены предложения ({_offer_median_price/1000:.0f}k)",
+                    marker=dict(size=16, color="#f28e2b", symbol="line-ns",
+                                line=dict(width=3, color="#f28e2b")),
                 ))
-            if _mkt_price is not None:
+            if p0 is not None and pd.notna(p0):
                 fig_pos.add_trace(go.Scatter(
-                    y=["Рынок"], x=[_mkt_price / 1000], mode="markers",
-                    name=f"Средневзвешенная ({_mkt_price/1000:.0f}k)",
-                    marker=dict(size=16, color="#4393c3", symbol="line-ns",
-                                line=dict(width=3, color="#4393c3")),
+                    y=["Предложение"], x=[p0 / 1000], mode="markers",
+                    name=f"Средневзвешенная цена предложения ({p0/1000:.0f}k)",
+                    marker=dict(size=16, color="#8c8c8c", symbol="line-ns",
+                                line=dict(width=3, color="#8c8c8c")),
                 ))
             fig_pos.add_trace(go.Scatter(
-                y=["Рынок"], x=[my_price / 1000], mode="markers",
+                y=["Предложение"], x=[my_price / 1000], mode="markers",
                 name=f"Плановая ({my_price/1000:.0f}k)",
                 marker=dict(size=16, color="#d7191c", symbol="circle",
                             line=dict(width=2, color="#fff")),
@@ -717,8 +975,8 @@ with col_right:
                 yref="paper", yanchor="bottom", xanchor="right")
             fig_pos.update_layout(
                 xaxis_title="Цена, тыс. руб./м²",
-                xaxis=dict(range=[_mn/1000*0.92, _mx/1000*1.08]),
-                height=170, margin=dict(l=10, r=10, t=5, b=58),
+                xaxis=dict(range=[_mn/1000, _mx/1000]),
+                height=220, margin=dict(l=10, r=10, t=5, b=58),
                 legend=dict(orientation="h", x=0.5, xanchor="center",
                             y=-1.2, font=dict(size=10)),
                 bargap=0.4, yaxis=dict(showticklabels=False),
@@ -729,98 +987,166 @@ with col_right:
 
 st.markdown("### Готовые сценарии")
 st.markdown(
-    '<div class="block-note">Прогноз спроса и выручки при стандартных ценовых шоках.</div>',
+    '<div class="block-note">Прогноз спроса и выручки на выбранный месяц при стандартных ценовых шоках. Во второй колонке показана цена сценария: в строке 0% она равна P_base — средневзвешенной цене предложения; в остальных строках рассчитывается как P_base × (1 + изм. цены).</div>',
     unsafe_allow_html=True,
 )
 if seg_row is not None and seg_id:
     tbl = (
         scenarios[scenarios["segment_id"] == seg_id]
-        [["shock_pct", "P_scenario", "Q_base_m2", "Q_scenario", "delta_q_pct"]]
+        [[c for c in ["shock_pct", "P_scenario", "Q_base_m2", "Q_base_total_m2",
+                        "Q_scenario", "Q_scenario_total",
+                        "Q_scenario_p10", "Q_scenario_p50", "Q_scenario_p90",
+                        "delta_q_pct"] if c in scenarios.columns]]
         .copy()
     )
     if p0 is not None and p0 > 0:
-        tbl["rev_base_mln"]  = (p0 * tbl["Q_base_m2"]) / 1_000_000
-        tbl["rev_sc_mln"]    = (tbl["P_scenario"] * tbl["Q_scenario"]) / 1_000_000
+        _p_scenario_ui = tbl["P_scenario"].round()
+        _q_base_ui = tbl["Q_base_m2"].round()
+        _q_scenario_ui = tbl["Q_scenario"].round()
+        tbl["rev_base_mln"]  = (round(p0) * _q_base_ui) / 1_000_000
+        tbl["rev_sc_mln"]    = (_p_scenario_ui * _q_scenario_ui) / 1_000_000
         tbl["delta_rev_pct"] = (tbl["rev_sc_mln"] / tbl["rev_base_mln"] - 1) * 100
     tbl = tbl.rename(columns={
-        "shock_pct":   "Δ цены, %",
-        "P_scenario":  "P, руб./м²",
-        "Q_base_m2":   "Q_base, м²",
-        "Q_scenario":  "Q сцен., м²",
-        "delta_q_pct": "Δ спроса, %",
+        "shock_pct":   "Изм. цены, %",
+        "P_scenario":  "Цена сценария, руб./м²",
+        "Q_base_m2":   "Базовый спрос, м²",
+        "Q_scenario":  "Сценарный спрос, м²",
+        "delta_q_pct": "Изм. спроса, %",
     })
-    tbl["Δ цены, %"]   = tbl["Δ цены, %"].apply(lambda x: f"{x:+.0f}%")
-    tbl["Δ спроса, %"] = tbl["Δ спроса, %"].apply(lambda x: f"{x:+.1f}%")
-    tbl["Q_base, м²"]  = tbl["Q_base, м²"].apply(lambda x: f"{x:,.0f}".replace(",", " "))
-    tbl["Q сцен., м²"] = tbl["Q сцен., м²"].apply(lambda x: f"{x:,.0f}".replace(",", " "))
-    tbl["P, руб./м²"]  = tbl["P, руб./м²"].apply(lambda x: f"{x:,.0f}".replace(",", " "))
+    tbl["Изм. цены, %"] = tbl["Изм. цены, %"].apply(lambda x: f"{x:+.0f}%")
+    tbl["Изм. спроса, %"] = tbl["Изм. спроса, %"].apply(lambda x: f"{x:+.1f}%")
+    tbl["Базовый спрос, м²"] = tbl["Базовый спрос, м²"].apply(lambda x: f"{x:,.0f}".replace(",", " "))
+    tbl["Сценарный спрос, м²"] = tbl["Сценарный спрос, м²"].apply(lambda x: f"{x:,.0f}".replace(",", " "))
+    tbl["Цена сценария, руб./м²"] = tbl["Цена сценария, руб./м²"].apply(lambda x: f"{x:,.0f}".replace(",", " "))
     if "rev_base_mln" in tbl.columns:
-        tbl["Выручка_base, млн"] = tbl["rev_base_mln"].apply(lambda x: f"{x:.1f}")
-        tbl["Выручка_сцен, млн"] = tbl["rev_sc_mln"].apply(lambda x: f"{x:.1f}")
-        tbl["Δ выручки, %"]      = tbl["delta_rev_pct"].apply(lambda x: f"{x:+.1f}%")
-        show_cols = ["Δ цены, %", "P, руб./м²", "Q_base, м²", "Q сцен., м²",
-                     "Δ спроса, %", "Выручка_base, млн", "Выручка_сцен, млн", "Δ выручки, %"]
+        tbl["Базовая выручка, млн"] = tbl["rev_base_mln"].apply(lambda x: f"{x:.1f}")
+        tbl["Сценарная выручка, млн"] = tbl["rev_sc_mln"].apply(lambda x: f"{x:.1f}")
+        tbl["Изм. выручки, %"] = tbl["delta_rev_pct"].apply(lambda x: f"{x:+.1f}%")
+        show_cols = ["Изм. цены, %", "Цена сценария, руб./м²", "Базовый спрос, м²",
+                     "Сценарный спрос, м²", "Изм. спроса, %",
+                     "Базовая выручка, млн", "Сценарная выручка, млн", "Изм. выручки, %"]
     else:
-        show_cols = ["Δ цены, %", "P, руб./м²", "Q_base, м²", "Q сцен., м²", "Δ спроса, %"]
+        show_cols = ["Изм. цены, %", "Цена сценария, руб./м²", "Базовый спрос, м²",
+                     "Сценарный спрос, м²", "Изм. спроса, %"]
     st.dataframe(tbl[show_cols], use_container_width=True, hide_index=True, height=420)
 else:
     st.info("Сценарии появятся после выбора разреза.")
 
-st.markdown("### Карта проектов")
+st.markdown("### Карта объектов предложения")
 st.markdown(
     '<div class="block-note">'
-    'Красная точка - выбранный жилой комплекс, остальные - объекты рыночного окружения. '
-    'На карте отображаются только проекты, присутствующие в очищенной базе предложений '
-    'за выбранный период анализа.</div>',
+    'Карта отображает объекты предложения бизнес- и комфорт-класса в выбранном разрезе. '
+    'Если выбран конкретный жилой комплекс, он подсвечивается красной точкой, остальные точки показывают рыночное окружение. '
+    'Наличие объекта на карте означает, что он есть в подготовленной базе предложения, но не гарантирует отдельный прогноз спроса по нему.</div>',      
     unsafe_allow_html=True,
 )
 
-_map_df = map_obj.dropna(subset=["lat", "lng"]).copy()
-if sel_region: _map_df = _map_df[_map_df["macro_region"].astype(str) == sel_region]
-if sel_okrug:  _map_df = _map_df[_map_df["okrug"].astype(str) == sel_okrug]
-if sel_class:  _map_df = _map_df[_map_df["project_class"].astype(str) == sel_class]
 if sel_room:
-    _map_room_proj_ids = set(
-        comp[comp["room_group"].astype(str) == str(sel_room)]["project_group_id"].dropna().astype(str).unique()
+    _map_metric_df = comp.copy()
+    if _eff_region:
+        _map_metric_df = _map_metric_df[_map_metric_df["macro_region"].astype(str) == _eff_region]
+    if _eff_okrug:
+        _map_metric_df = _map_metric_df[_map_metric_df["okrug"].astype(str) == _eff_okrug]
+    if _mkt_eff_class:
+        _map_metric_df = _map_metric_df[_map_metric_df["project_class"].astype(str) == _mkt_eff_class]
+    _map_metric_df = _map_metric_df[_map_metric_df["room_group"].astype(str) == str(sel_room)].copy()
+
+    _map_lookup_cols = [
+        c for c in [
+            "project_group_id", "project_group_name", "developer", "lat", "lng",
+            "map_ready", "Q_base_project", "beta_project"
+        ]
+        if c in map_obj.columns
+    ]
+    _map_lookup = (
+        map_obj[_map_lookup_cols]
+        .dropna(subset=["project_group_id"])
+        .drop_duplicates(subset=["project_group_id"])
     )
-    _map_df = _map_df[_map_df["project_group_id"].astype(str).isin(_map_room_proj_ids)]
+
+    _map_df = _map_metric_df.merge(
+        _map_lookup,
+        on="project_group_id",
+        how="left",
+        suffixes=("", "_map"),
+    )
+    _map_df = _map_df.dropna(subset=["lat", "lng"]).copy()
+    _map_df["map_room_label"] = ROOM_LABELS.get(str(sel_room), str(sel_room))
+    _map_df["map_metric_level"] = "выбранная комнатность"
+else:
+    _map_df = map_obj.dropna(subset=["lat", "lng"]).copy()
+    if _eff_region:
+        _map_df = _map_df[_map_df["macro_region"].astype(str) == _eff_region]
+    if _eff_okrug:
+        _map_df = _map_df[_map_df["okrug"].astype(str) == _eff_okrug]
+    if _mkt_eff_class:
+        _map_df = _map_df[_map_df["project_class"].astype(str) == _mkt_eff_class]
+    _map_df["map_room_label"] = "все комнатности"
+    _map_df["map_metric_level"] = "жилой комплекс"
 
 if _map_df.empty:
     st.warning("Нет проектов с координатами для выбранных фильтров.")
 else:
     def _sz(supply):
-        if pd.isna(supply) or supply <= 0: return 8.0
-        return float(np.clip(6 + np.log1p(supply / 200) * 2, 8, 16))
+        if pd.isna(supply) or supply <= 0:
+            return 8.0
+        return float(np.clip(6 + np.log1p(float(supply) / 200) * 2, 8, 16))
 
     fig_map = go.Figure()
 
     _sel_pid = str(sel_proj_id) if sel_proj_id else "__none__"
+
     for cls, grp in _map_df.groupby("project_class", observed=True):
         _g = grp[grp["project_group_id"].astype(str) != _sel_pid]
-        if _g.empty: continue
+        if _g.empty:
+            continue
+
+        _developer_series = (
+            _g["developer"].fillna("-")
+            if "developer" in _g.columns
+            else pd.Series(["-"] * len(_g), index=_g.index)
+        )
+        _n_lots_series = (
+            _g["n_lots"].apply(fmt_int)
+            if "n_lots" in _g.columns
+            else pd.Series(["-"] * len(_g), index=_g.index)
+        )
+        _map_ready_series = (
+            _g["map_ready"]
+            if "map_ready" in _g.columns
+            else pd.Series([False] * len(_g), index=_g.index)
+        )
+
         fig_map.add_trace(go.Scattermapbox(
-            lat=_g["lat"].tolist(), lon=_g["lng"].tolist(),
+            lat=_g["lat"].tolist(),
+            lon=_g["lng"].tolist(),
             mode="markers",
             marker=dict(
                 size=[_sz(v) for v in _g.get("supply_m2", pd.Series(dtype=float))],
-                color=CLASS_COLOR.get(str(cls), "#999"), opacity=0.65,
+                color=CLASS_COLOR.get(str(cls), "#999"),
+                opacity=0.65,
             ),
-            name=str(cls), showlegend=True,
+            name=str(cls),
+            showlegend=True,
             hovertemplate=(
                 "<b>%{customdata[0]}</b><br>"
                 "Разработчик: %{customdata[1]}<br>"
-                "Цена: %{customdata[2]}<br>"
-                "Предложение: %{customdata[3]}<br>"
-                "Статус: %{customdata[4]}<extra></extra>"
+                "Комнатность: %{customdata[2]}<br>"
+                "Средневзвешенная цена предложения: %{customdata[3]}<br>"
+                "Объём предложения: %{customdata[4]}<br>"
+                "Количество лотов: %{customdata[5]}<br>"
+                "Статус: %{customdata[6]}<br>"
+                "Метрики точки: %{customdata[7]}<extra></extra>"
             ),
             customdata=list(zip(
                 _g["project_group_name"].fillna("-"),
-                _g.get("developer", pd.Series(["-"] * len(_g))).fillna("-"),
+                _developer_series,
+                _g["map_room_label"].fillna("-"),
                 _g.get("price_w_avg", pd.Series(dtype=float)).apply(fmt_price),
                 _g.get("supply_m2", pd.Series(dtype=float)).apply(fmt_m2),
-                _g.get("map_ready", pd.Series([False]*len(_g))).map(
-                    lambda x: "расчётный объект" if x else "рыночный объект"
-                ),
+                _n_lots_series,
+                _map_ready_series.map(lambda x: "расчетный объект" if x else "рыночный объект"),
+                _g["map_metric_level"].fillna("жилой комплекс"),
             )),
         ))
 
@@ -828,25 +1154,44 @@ else:
         _sp = _map_df[_map_df["project_group_id"].astype(str) == _sel_pid]
         if not _sp.empty:
             r = _sp.iloc[0]
-            _bp = r.get('beta_project')
-            try:
-                _bp_str = f"{float(_bp):.3f}"
-            except (TypeError, ValueError):
-                _bp_str = '-'
+            _bp = r.get("beta_project")
+            _bp_str = (
+                f"{float(_bp):.3f}"
+                if _bp is not None and pd.notna(_bp)
+                else "нет проектной оценки"
+            )
+            _qbp = r.get("Q_base_project")
+            _qbp_str = (
+                fmt_m2(_qbp)
+                if _qbp is not None and pd.notna(_qbp)
+                else "нет проектного прогноза"
+            )
+            _calc_level_str = seg_level if seg_level else "-"
+            _sel_lots = fmt_int(r.get("n_lots")) if "n_lots" in r.index else "-"
+            _sel_room_label = r.get("map_room_label", "все комнатности")
+            _sel_metric_level = r.get("map_metric_level", "жилой комплекс")
+
             fig_map.add_trace(go.Scattermapbox(
-                lat=[r["lat"]], lon=[r["lng"]],
+                lat=[r["lat"]],
+                lon=[r["lng"]],
                 mode="markers+text",
                 marker=dict(size=28, color="#d7191c"),
-                text=["★"], textfont=dict(size=16, color="white"),
+                text=["★"],
+                textfont=dict(size=16, color="white"),
                 textposition="middle center",
-                name=str(r.get("project_group_name", "Выбранный ЖК")),
+                name=str(r.get("project_group_name", "Выбранный жилой комплекс")),
                 showlegend=True,
                 hovertemplate=(
                     f"<b>★ {r.get('project_group_name','-')}</b><br>"
                     f"Класс: {r.get('project_class','-')}<br>"
-                    f"Средняя цена в прайсе: {fmt_price(r.get('price_w_avg'))}<br>"
-                    f"Q_base проекта: {fmt_m2(r.get('Q_base_project'))}<br>"
-                    f"Эластичность OLS (β): {_bp_str}"
+                    f"Комнатность: {_sel_room_label}<br>"
+                    f"Средневзвешенная цена предложения: {fmt_price(r.get('price_w_avg'))}<br>"
+                    f"Объём предложения: {fmt_m2(r.get('supply_m2'))}<br>"
+                    f"Количество лотов: {_sel_lots}<br>"
+                    f"Прогноз спроса проекта (Q_base): {_qbp_str}<br>"
+                    f"Эластичность проекта OLS (β): {_bp_str}<br>"
+                    f"KPI сверху рассчитаны на уровне: {_calc_level_str}<br>"
+                    f"Метрики точки: {_sel_metric_level}"
                     "<extra></extra>"
                 ),
             ))
@@ -862,78 +1207,18 @@ else:
 
     fig_map.update_layout(
         mapbox=dict(style="open-street-map", center=center, zoom=zoom),
-        height=580, margin=dict(l=0, r=0, t=0, b=0),
-        legend=dict(orientation="v", x=0.01, y=0.99,
-                    xanchor="left", yanchor="top",
-                    bgcolor="rgba(255,255,255,.84)",
-                    bordercolor="rgba(0,0,0,.10)", borderwidth=1,
-                    font=dict(size=11)),
+        height=580,
+        margin=dict(l=0, r=0, t=0, b=0),
+        legend=dict(
+            orientation="v",
+            x=0.01,
+            y=0.99,
+            xanchor="left",
+            yanchor="top",
+            bgcolor="rgba(255,255,255,.84)",
+            bordercolor="rgba(0,0,0,.10)",
+            borderwidth=1,
+            font=dict(size=11),
+        ),
     )
     st.plotly_chart(fig_map, use_container_width=True, config={"scrollZoom": True})
-
-if sel_proj_id and comp_row is not None:
-    with st.expander("Конкурентный анализ проекта", expanded=False):
-        _proj_comp = comp[comp["project_group_id"].astype(str) == str(sel_proj_id)].copy()
-        if sel_room:
-            _proj_comp = _proj_comp[_proj_comp["room_group"].astype(str) == str(sel_room)]
-        if not _proj_comp.empty:
-            _proj_comp["Комнатность"] = _proj_comp["room_group"].astype(str).map(
-                lambda x: ROOM_LABELS.get(x, x)
-            )
-            _show = _proj_comp.rename(columns={
-                "price_w_avg":         "Цена ЖК, руб./м²",
-                "market_price_w_avg":  "Цена рынка, руб./м²",
-                "price_premium_pct":   "Премия, %",
-                "price_percentile":    "Перцентиль, %",
-                "n_competitors":       "Конкурентов",
-                "comp_level":          "Уровень сравнения",
-                "supply_m2":           "Предложение ЖК, м²",
-            })[["Комнатность", "Цена ЖК, руб./м²", "Цена рынка, руб./м²",
-                 "Премия, %", "Перцентиль, %", "Конкурентов", "Уровень сравнения"]]
-            st.dataframe(_show, use_container_width=True, hide_index=True)
-
-with st.expander("Расшифровка метрик и методология", expanded=False):
-    st.markdown(
-        "#### Метрики спроса и цены\n"
-        "- **Q_base** - базовый прогноз спроса (м²/мес.) для выбранного разреза. "
-        "Рассчитывается как среднее предсказание модели LightGBM за выбранный 3-месячный период.\n"
-        "- **Q_сценарный** - прогноз спроса при плановой цене по формуле: "
-        "Q = Q_base × (1 + ΔP)^β, где ΔP - относительное изменение цены.\n"
-        "- **P_base** - средневзвешенная цена предложения в сегменте за период (вес = объём предложения в м²).\n"
-        "- **Плановая цена** - цена, задаваемая пользователем через слайдер.\n\n"
-        "#### Эластичность\n"
-        "- **β (OLS)** - коэффициент ценовой эластичности спроса. При β = -2.0: рост цены "
-        "на 1% → снижение спроса на ~2%. Оценён методом within-FE OLS по многоуровневой "
-        "панели (31 уровень агрегации). Назначается по схеме: segment → level → global (fallback).\n"
-        "- **β (DML)** - альтернативная оценка методом двойного машинного обучения "
-        "(LightGBM nuisance + 5-fold cross-fitting). Оценка также отрицательная и статистически "
-        "значимая (β ≈ -1.01, p<0.001), но по модулю слабее OLS. Используется как robustness-check: "
-        "направление ценового эффекта устойчиво к методу оценки. Основной сценарий строится по OLS.\n\n"
-        "#### Рыночные ориентиры\n"
-        "- **Средневзвешенная цена рынка** - средняя цена конкурентов, взвешенная по объёму "
-        "предложения (м²). Отражает реальный ценовой центр рынка с учётом масштаба проектов.\n"
-        "- **Медиана рынка** - срединная цена среди проектов (50-й перцентиль). "
-        "Устойчива к выбросам.\n"
-        "- **Ценовой перцентиль** - доля объектов на рынке дешевле плановой цены. "
-        "Перцентиль 80% означает, что плановая цена выше 80% конкурентов.\n\n"
-        "#### Выручка\n"
-        "- **Базовая выручка** = P_base × Q_base. Ожидаемая выручка при текущей рыночной цене.\n"
-        "- **Сценарная выручка** = Плановая цена × Q_сценарный.\n"
-        "- **Δ выручки** - изменение выручки относительно базовой. Спрос может снижаться, "
-        "но выручка при этом расти - это ключевой инсайт для ценовой стратегии.\n\n"
-        "#### Ограничения модели\n"
-        "- Модель работает только на проектах из очищенной базы предложений. "
-        "Отсутствие ЖК на карте означает отсутствие в базе за выбранный период.\n"
-        "- Малые сегменты (Q_base < 10 м²) дают нестабильные прогнозы - отображается предупреждение.\n"
-        "- Сценарии с изменением цены ≥ 20% выходят за пределы типичной краткосрочной динамики.\n"
-        "- Оценки эластичности - условные ценовые реакции при контроле FE сегментов "
-        "и ненценовых факторов спроса, не строгая причинная идентификация."
-    )
-
-st.caption(
-    f"OLS β_global = {BETA_OLS:.4f} (p<0.001, multilevel within-FE, n=395k). "
-    f"DML β = {BETA_DML:.4f} (p<0.001, 5-fold cross-fit, robustness check). "
-    f"Q_base и конкурентная среда - период {sel_period}. "
-    "beta_assigned: segment → level → global (fallback). "
-    "ML: LightGBM прогнозирует спрос. OLS: интерпретируемая эластичность. DML: robustness-check."
-)
